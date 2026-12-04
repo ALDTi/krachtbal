@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b3d0b">
+<link rel="manifest" href="manifest.json">
+<title>Krachtbal worpen</title>
+<style>
+:root{
+  --bg:#f4f5f2; --fg:#1b1f1a; --panel:#ffffff; --line:#d5d9d0; --muted:#5d655a;
+  --accent:#2f6f3a; --accent-fg:#ffffff; --home:#2e9d4a; --away:#d24444; --danger:#b3261e;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#121411; --fg:#e8ebe5; --panel:#1c1f1a; --line:#32372f; --muted:#9aa396;
+    --accent:#4a9e59; --accent-fg:#0c110b; --home:#2e9d4a; --away:#d24444; --danger:#f2867f;
+  }
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{background:var(--bg);color:var(--fg);font:16px/1.35 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  display:flex;flex-direction:column;height:100dvh;padding:env(safe-area-inset-top) 16px env(safe-area-inset-bottom);overflow:hidden}
+#top{display:flex;gap:12px;align-items:flex-start;justify-content:space-between;padding:10px 0;flex:0 0 auto}
+#label{white-space:pre-line;font-size:13px;color:var(--muted);flex:1;min-width:0;max-height:12em;overflow:auto}
+button{font:inherit;min-height:44px;padding:8px 14px;border-radius:10px;border:1px solid var(--line);background:var(--panel);color:var(--fg);cursor:pointer}
+button.primary{background:var(--accent);color:var(--accent-fg);border-color:var(--accent)}
+button.home{background:var(--home);border-color:var(--home);color:#fff}
+button.away{background:var(--away);border-color:var(--away);color:#fff}
+button.danger{color:var(--danger)}
+#wrap{flex:1;min-height:0;position:relative}
+#cv{position:absolute;inset:0;touch-action:none;display:block}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:16px;z-index:10}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px;width:100%;max-width:520px;max-height:90dvh;overflow:auto;display:flex;flex-direction:column;gap:10px}
+.card h2{margin:0;font-size:18px}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.col{display:flex;flex-direction:column;gap:8px;min-width:0}
+.col button{overflow:hidden;text-overflow:ellipsis}
+.row{display:flex;gap:8px;align-items:center}
+.row>span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.row>button.grow{flex:1;text-align:left}
+input{font:inherit;min-height:44px;padding:8px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--fg);width:100%}
+small{color:var(--muted)}
+</style>
+</head>
+<body>
+<div id="top">
+  <div id="label"></div>
+  <button id="menuBtn">Menu</button>
+</div>
+<div id="wrap"><canvas id="cv"></canvas></div>
+<input type="file" id="importFile" accept=".json,application/json" hidden>
+
+<script>
+// ------------------------------------------------------------ constanten
+const FIELD_W = 14, FIELD_L = 50, BUF = 5;
+const LINES = [12, 4, 9, 9, 4, 12];            // afstanden tussen de lijnen (som = 50)
+const HOME_COLOR = '#2e9d4a', AWAY_COLOR = '#d24444';
+
+// ------------------------------------------------------------ toestand
+let db = null;
+let match = null;      // geladen match
+let players = [];      // spelers van de match: {id, match_id, team, name}
+let throws = [];       // worpen van de match
+let points = [];       // tikken van de worp die bezig is (in meter)
+let shown = [];        // worpen die getoond worden (speler-profiel)
+let extraText = '';    // profieltekst onder het matchlabel
+let cur = null;        // open popup
+
+const $ = s => document.querySelector(s);
+const cv = $('#cv'), ctx = cv.getContext('2d'), wrap = $('#wrap');
+
+// ------------------------------------------------------------ database (IndexedDB)
+function openDB() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open('krachtbal', 1);
+    r.onupgradeneeded = () => {
+      const d = r.result;
+      d.createObjectStore('matches', {keyPath: 'id', autoIncrement: true});
+      d.createObjectStore('players', {keyPath: 'id', autoIncrement: true}).createIndex('match', 'match_id');
+      d.createObjectStore('throws', {keyPath: 'id', autoIncrement: true}).createIndex('match', 'match_id');
+    };
+    r.onsuccess = () => { db = r.result; res(); };
+    r.onerror = () => rej(r.error);
+  });
+}
+const store = (name, mode = 'readonly') => db.transaction(name, mode).objectStore(name);
+const req = r => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+const allOf = name => req(store(name).getAll());
+const byMatch = (name, id) => req(store(name).index('match').getAll(id));
+
+// ------------------------------------------------------------ kleine DOM-helpers
+function h(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k.startsWith('on')) e.addEventListener(k.slice(2), v); else e.setAttribute(k, v);
+  }
+  e.append(...kids);
+  return e;
+}
+const btn = (text, onclick, cls = '') => h('button', {class: cls, onclick}, text);
+
+function modal(title, ...content) {
+  closeModal();
+  cur = h('div', {class: 'modal'}, h('div', {class: 'card'}, h('h2', {}, title), ...content));
+  document.body.append(cur);
+}
+function closeModal() { if (cur) { cur.remove(); cur = null; } }
+function info(text) { modal('Info', h('div', {}, text), btn('OK', closeModal, 'primary')); }
+
+// ------------------------------------------------------------ geometrie
+// Eén schaal voor x en y, veld gecentreerd. Meter-y = 0 ligt onderaan (zoals in de Kivy-versie).
+let S = 1, OX = 0, OY = 0;
+function resize() {
+  const w = wrap.clientWidth, hgt = wrap.clientHeight, dpr = window.devicePixelRatio || 1;
+  cv.width = w * dpr; cv.height = hgt * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  S = Math.min(w / (FIELD_W + 2 * BUF), hgt / (FIELD_L + 2 * BUF));
+  OX = (w - FIELD_W * S) / 2;
+  OY = hgt - (hgt - FIELD_L * S) / 2;
+  draw();
+}
+const toPx = (mx, my) => [OX + mx * S, OY - my * S];
+const toM = (px, py) => [(px - OX) / S, (OY - py) / S];
+
+function line(x1, y1, x2, y2) {
+  const [a, b] = toPx(x1, y1), [c, d] = toPx(x2, y2);
+  ctx.beginPath(); ctx.moveTo(a, b); ctx.lineTo(c, d); ctx.stroke();
+}
+
+function draw() {
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  // veld + buffer
+  const [bx, by] = toPx(-BUF, FIELD_L + BUF);
+  ctx.fillStyle = '#0b4d0b';
+  ctx.fillRect(bx, by, (FIELD_W + 2 * BUF) * S, (FIELD_L + 2 * BUF) * S);
+
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 2;
+  line(0, 0, 0, FIELD_L);                       // zijlijnen
+  line(FIELD_W, 0, FIELD_W, FIELD_L);
+  let pos = 0;
+  const positions = [0];
+  for (const d of LINES) { pos += d; positions.push(pos); }
+  positions.forEach((p, i) => {                 // de 2e en 6e lijn steken 1 m over de zijlijn
+    const extra = (i === 1 || i === 5) ? 1 : 0;
+    line(-extra, p, FIELD_W + extra, p);
+  });
+
+  // worpen van de geselecteerde speler
+  for (const t of shown) {
+    ctx.strokeStyle = t.status === 'landed' ? '#ffd23f' : '#ff5a5a';
+    line(t.start_x, t.start_y, t.end_x, t.end_y);
+  }
+  // worp die nu bezig is
+  ctx.fillStyle = '#ff5a5a';
+  for (const [mx, my] of points) {
+    const [px, py] = toPx(mx, my);
+    ctx.beginPath(); ctx.arc(px, py, 6, 0, 2 * Math.PI); ctx.fill();
+  }
+}
+
+function updateLabel() {
+  if (!match) { $('#label').textContent = 'Geen match geladen.\nMenu > Nieuwe match of Laad match'; return; }
+  $('#label').textContent = `${match.date} - ${match.division}\n${match.home_team} vs ${match.away_team}\nWorpen: ${throws.length}` + extraText;
+}
+
+// ------------------------------------------------------------ worp registreren
+cv.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  if (cur) return;
+  if (!match) return info('Maak of laad eerst een match.');
+  if (!players.length) return info('Voeg eerst spelers toe via Menu > Teams.');
+  const r = cv.getBoundingClientRect();
+  const [mx, my] = toM(e.clientX - r.left, e.clientY - r.top);
+  if (mx < -BUF || mx > FIELD_W + BUF || my < -BUF || my > FIELD_L + BUF) return;   // buiten veld + buffer
+  if (!points.length) { shown = []; extraText = ''; updateLabel(); }                // nieuwe worp: oude weergave wissen
+  points.push([mx, my]);
+  draw();
+  if (points.length === 2) askThrower();
+});
+
+function cancelThrow() { points = []; closeModal(); draw(); }
+
+function playerColumns(onPick) {
+  const cols = h('div', {class: 'cols'});
+  for (const team of ['home', 'away']) {
+    const col = h('div', {class: 'col'});
+    for (const p of players.filter(p => p.team === team).sort((a, b) => a.name.localeCompare(b.name))) {
+      col.append(btn(p.name, () => onPick(team, p.name), team));
+    }
+    cols.append(col);
+  }
+  return cols;
+}
+
+function askThrower() {
+  modal('Wie gooide?', playerColumns((team, name) => askStatus(team, name)), btn('Annuleer', cancelThrow));
+}
+
+function askStatus(team, name) {
+  modal(`${name}: geland of gevangen?`,
+    btn('Geland', () => saveThrow(team, name, 'landed'), 'primary'),
+    btn('Gevangen', () => saveThrow(team, name, 'caught')),
+    btn('Annuleer', cancelThrow));
+}
+
+async function saveThrow(team, thrower, status) {
+  const [[sx, sy], [ex, ey]] = points;
+  const t = {
+    match_id: match.id,
+    throw_nr: Math.max(0, ...throws.map(x => x.throw_nr)) + 1,
+    team, thrower,
+    distance: Math.hypot(ex - sx, ey - sy),     // rechte werpafstand (m)
+    actual_distance: Math.abs(ey - sy),         // enkel in de lengte van het veld (m)
+    status,
+    start_x: sx, start_y: sy, end_x: ex, end_y: ey,
+    buffer_area: (ex < 0 || ex > FIELD_W || ey < 0 || ey > FIELD_L) ? 1 : 0
+  };
+  t.id = await req(store('throws', 'readwrite').add(t));
+  throws.push(t);
+  points = [];
+  closeModal(); draw(); updateLabel();
+}
+
+async function deleteLastThrow() {
+  closeModal();
+  if (!match) return info('Geen match geladen.');
+  if (!throws.length) return info('Nog geen worpen.');
+  const last = throws.reduce((a, b) => (a.id > b.id ? a : b));
+  await req(store('throws', 'readwrite').delete(last.id));
+  throws = throws.filter(t => t.id !== last.id);
+  shown = []; extraText = '';
+  draw(); updateLabel();
+}
+
+// ------------------------------------------------------------ matchen
+function newMatch() {
+  const d = new Date();
+  const today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const f = {
+    division: h('input', {placeholder: 'Reeks'}),
+    date: h('input', {placeholder: 'Datum (YYYY-MM-DD)', value: today}),
+    home_team: h('input', {placeholder: 'Thuisploeg'}),
+    away_team: h('input', {placeholder: 'Uitploeg'})
+  };
+  modal('Nieuwe match', ...Object.values(f),
+    btn('Maak match', async () => {
+      const m = {};
+      for (const k in f) m[k] = f[k].value.trim();
+      m.id = await req(store('matches', 'readwrite').add(m));
+      loadMatch(m.id);
+    }, 'primary'),
+    btn('Annuleer', closeModal));
+}
+
+async function loadMatchList() {
+  const ms = (await allOf('matches')).sort((a, b) => (b.date || '').localeCompare(a.date || '') || b.id - a.id);
+  if (!ms.length) return info('Nog geen matchen opgeslagen.');
+  const rows = ms.map(m => h('div', {class: 'row'},
+    h('button', {class: 'grow', onclick: () => loadMatch(m.id)}, `${m.date} - ${m.home_team} vs ${m.away_team}`),
+    h('button', {class: 'danger', 'aria-label': 'Verwijder match', onclick: () => deleteMatch(m)}, '✕')));
+  modal('Laad match', ...rows, btn('Annuleer', closeModal));
+}
+
+async function deleteMatch(m) {
+  if (!confirm(`Match ${m.home_team} vs ${m.away_team} (${m.date}) en alle worpen verwijderen?`)) return;
+  for (const p of await byMatch('players', m.id)) await req(store('players', 'readwrite').delete(p.id));
+  for (const t of await byMatch('throws', m.id)) await req(store('throws', 'readwrite').delete(t.id));
+  await req(store('matches', 'readwrite').delete(m.id));
+  if (match && match.id === m.id) { match = null; players = []; throws = []; points = []; shown = []; extraText = ''; draw(); updateLabel(); }
+  loadMatchList();
+}
+
+async function loadMatch(id) {
+  match = await req(store('matches').get(id));
+  players = await byMatch('players', id);
+  throws = (await byMatch('throws', id)).sort((a, b) => a.throw_nr - b.throw_nr);
+  points = []; shown = []; extraText = '';
+  closeModal(); draw(); updateLabel();
+}
+
+// ------------------------------------------------------------ teams
+function editTeams() {
+  if (!match) return info('Geen match geladen.');
+  const cols = h('div', {class: 'cols'});
+  for (const team of ['home', 'away']) {
+    const col = h('div', {class: 'col'}, h('strong', {}, match[team + '_team'] || (team === 'home' ? 'Thuis' : 'Uit')));
+    for (const p of players.filter(p => p.team === team)) {
+      col.append(h('div', {class: 'row'}, h('span', {}, p.name),
+        h('button', {class: 'danger', 'aria-label': 'Verwijder speler', onclick: () => removePlayer(p)}, '✕')));
+    }
+    const input = h('input', {placeholder: 'Naam speler'});
+    col.append(input, btn('Voeg toe', () => addPlayer(team, input.value.trim())));
+    cols.append(col);
+  }
+  modal('Teams', cols, h('small', {}, 'Een speler verwijderen laat bestaande worpen staan.'), btn('Klaar', closeModal, 'primary'));
+}
+
+async function addPlayer(team, name) {
+  if (name && !players.some(p => p.team === team && p.name === name)) {
+    const p = {match_id: match.id, team, name};
+    p.id = await req(store('players', 'readwrite').add(p));
+    players.push(p);
+  }
+  editTeams();   // popup opnieuw opbouwen met de nieuwe lijst
+}
+
+async function removePlayer(p) {
+  await req(store('players', 'readwrite').delete(p.id));
+  players = players.filter(x => x.id !== p.id);
+  editTeams();
+}
+
+// ------------------------------------------------------------ statistieken
+function pickPlayer() {
+  closeModal();
+  if (!match) return info('Geen match geladen.');
+  modal('Toon worpen van...', playerColumns((team, name) => showPlayer(name)), btn('Annuleer', closeModal));
+}
+
+function showPlayer(name) {
+  closeModal();
+  shown = throws.filter(t => t.thrower === name);
+  const n = shown.length, landed = shown.filter(t => t.status === 'landed');
+  const sum = (arr, k) => arr.reduce((a, t) => a + t[k], 0);
+  if (n) {
+    extraText = `\n\nProfiel ${name}: ${n} worpen, ${Math.round(100 * landed.length / n)}% geland\n` +
+      `Gem. werpafstand: ${(sum(shown, 'distance') / n).toFixed(2)} m\n` +
+      `Max. werpafstand: ${Math.max(...shown.map(t => t.distance)).toFixed(2)} m\n` +
+      `Gem. lengte-afstand: ${(sum(shown, 'actual_distance') / n).toFixed(2)} m` +
+      (landed.length ? `\nGem. lengte-afstand geland: ${(sum(landed, 'actual_distance') / landed.length).toFixed(2)} m` : '');
+  } else {
+    extraText = `\n\n${name}: nog geen worpen`;
+  }
+  draw(); updateLabel();
+}
+
+// ------------------------------------------------------------ export / backup
+function download(name, text, type) {
+  const a = h('a', {href: URL.createObjectURL(new Blob([text], {type})), download: name});
+  document.body.append(a); a.click(); a.remove();
+}
+
+function exportCSV() {
+  closeModal();
+  if (!match) return info('Geen match geladen.');
+  const cols = ['throw_nr', 'team', 'thrower', 'distance', 'actual_distance', 'status',
+                'start_x', 'start_y', 'end_x', 'end_y', 'buffer_area'];
+  const decimals = ['distance', 'actual_distance', 'start_x', 'start_y', 'end_x', 'end_y'];
+  const cell = (c, v) => {
+    if (decimals.includes(c)) return v.toFixed(3).replace('.', ',');   // komma als decimaalteken: Belgisch Excel
+    const s = String(v);
+    return /[;"\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  };
+  const lines = [cols.join(';'), ...throws.map(t => cols.map(c => cell(c, t[c])).join(';'))];
+  download(`worpen_${match.date}_${match.home_team}_vs_${match.away_team}.csv`, '﻿' + lines.join('\n'), 'text/csv');
+}
+
+async function exportBackup() {
+  closeModal();
+  const data = {matches: await allOf('matches'), players: await allOf('players'), throws: await allOf('throws')};
+  download(`krachtbal_backup_${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(data), 'application/json');
+}
+
+async function importBackup(file) {
+  let data;
+  try { data = JSON.parse(await file.text()); } catch { return info('Dit is geen geldig back-upbestand.'); }
+  if (!confirm('Alle huidige data wordt vervangen door de back-up. Doorgaan?')) return;
+  for (const s of ['matches', 'players', 'throws']) {
+    await req(store(s, 'readwrite').clear());
+    for (const row of data[s] || []) await req(store(s, 'readwrite').put(row));
+  }
+  match = null; players = []; throws = []; points = []; shown = []; extraText = '';
+  closeModal(); draw(); updateLabel();
+  info('Back-up ingelezen.');
+}
+$('#importFile').addEventListener('change', e => { if (e.target.files[0]) importBackup(e.target.files[0]); e.target.value = ''; });
+
+// ------------------------------------------------------------ menu
+$('#menuBtn').addEventListener('click', () => {
+  if (cur) return;
+  const item = (text, fn, cls) => btn(text, () => { closeModal(); fn(); }, cls);
+  modal('Menu',
+    item('Nieuwe match', newMatch),
+    item('Laad match', loadMatchList),
+    item('Teams', editTeams),
+    item('Toon worpen', pickPlayer),
+    item('Laatste worp verwijderen', deleteLastThrow),
+    item('Exporteer CSV (deze match)', exportCSV),
+    item('Back-up maken (alles)', exportBackup),
+    item('Back-up terugzetten', () => $('#importFile').click()),
+    btn('Sluit', closeModal));
+});
+
+// ------------------------------------------------------------ start
+new ResizeObserver(resize).observe(wrap);   // ook als het label groeit of de gsm draait
+(async () => {
+  try {
+    await openDB();
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+  } catch (e) {
+    info('Opslag in de browser is niet beschikbaar: worpen worden niet bewaard.');
+  }
+  updateLabel();
+  resize();
+  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+})();
+</script>
+</body>
+</html>
