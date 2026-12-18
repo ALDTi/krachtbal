@@ -1,6 +1,6 @@
 // Cache-first: na het eerste bezoek werkt de app volledig offline.
 // Verhoog CACHE bij elke nieuwe versie van index.html, anders blijft de oude versie staan.
-const CACHE = 'krachtbal-v1';
+const CACHE = 'krachtbal-v2';
 const FILES = ['./', 'index.html', 'manifest.json', 'icon.svg'];
 
 self.addEventListener('install', e => {

@@ -18,7 +18,7 @@
   }
 }
 *{box-sizing:border-box}
-html,body{margin:0;height:100%}
+html,body{margin:0;height:100%;overscroll-behavior:none}   /* geen pull-to-refresh midden in een worp */
 body{background:var(--bg);color:var(--fg);font:16px/1.35 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
   display:flex;flex-direction:column;height:100dvh;padding:env(safe-area-inset-top) 16px env(safe-area-inset-bottom);overflow:hidden}
 #top{display:flex;gap:12px;align-items:flex-start;justify-content:space-between;padding:10px 0;flex:0 0 auto}
@@ -102,8 +102,13 @@ const btn = (text, onclick, cls = '') => h('button', {class: cls, onclick}, text
 
 function modal(title, ...content) {
   closeModal();
-  cur = h('div', {class: 'modal'}, h('div', {class: 'card'}, h('h2', {}, title), ...content));
-  document.body.append(cur);
+  const m = h('div', {class: 'modal'}, h('div', {class: 'card'}, h('h2', {}, title), ...content));
+  cur = m;
+  // Een popup die opent op je tik krijgt anders het "klik" van diezelfde tik (ghost click) en kiest zelf een knop.
+  // Daarom negeert hij de eerste 350 ms alle tikken.
+  m.style.pointerEvents = 'none';
+  setTimeout(() => { m.style.pointerEvents = ''; }, 350);
+  document.body.append(m);
 }
 function closeModal() { if (cur) { cur.remove(); cur = null; } }
 function info(text) { modal('Info', h('div', {}, text), btn('OK', closeModal, 'primary')); }
@@ -113,7 +118,8 @@ function info(text) { modal('Info', h('div', {}, text), btn('OK', closeModal, 'p
 let S = 1, OX = 0, OY = 0;
 function resize() {
   const w = wrap.clientWidth, hgt = wrap.clientHeight, dpr = window.devicePixelRatio || 1;
-  cv.width = w * dpr; cv.height = hgt * dpr;
+  cv.width = w * dpr; cv.height = hgt * dpr;          // pixels van het canvas (scherpte)
+  cv.style.width = w + 'px'; cv.style.height = hgt + 'px';   // grootte op het scherm: anders is het canvas dpr keer te groot
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   S = Math.min(w / (FIELD_W + 2 * BUF), hgt / (FIELD_L + 2 * BUF));
   OX = (w - FIELD_W * S) / 2;
@@ -391,6 +397,18 @@ $('#menuBtn').addEventListener('click', () => {
     item('Back-up terugzetten', () => $('#importFile').click()),
     btn('Sluit', closeModal));
 });
+
+// ------------------------------------------------------------ scherm aan houden tijdens de wedstrijd
+let wakeLock = null;
+async function keepAwake() {
+  try {
+    if ('wakeLock' in navigator && document.visibilityState === 'visible') {
+      wakeLock = await navigator.wakeLock.request('screen');
+    }
+  } catch (e) { /* niet ondersteund of geweigerd: het scherm dooft dan gewoon volgens je gsm-instelling */ }
+}
+document.addEventListener('visibilitychange', keepAwake);   // wake lock vervalt als je de app even verlaat
+document.addEventListener('pointerdown', () => { if (!wakeLock || wakeLock.released) keepAwake(); });
 
 // ------------------------------------------------------------ start
 new ResizeObserver(resize).observe(wrap);   // ook als het label groeit of de gsm draait
