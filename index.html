@@ -56,7 +56,6 @@ small{color:var(--muted)}
 const FIELD_W = 14, FIELD_L = 50, BUF = 5;
 const LINES = [12, 4, 9, 9, 4, 12];            // afstanden tussen de lijnen (som = 50)
 const HOME_COLOR = '#2e9d4a', AWAY_COLOR = '#d24444';
-
 // ------------------------------------------------------------ toestand
 let db = null;
 let match = null;      // geladen match
@@ -204,13 +203,17 @@ function askThrower() {
 }
 
 function askStatus(team, name) {
+  // De notitie is optioneel: laat je het veld leeg, dan is er geen extra tik nodig.
+  const note = h('input', {placeholder: 'Notitie (optioneel), bv. rugworp', maxlength: '200', enterkeyhint: 'done'});
+  note.addEventListener('keydown', e => { if (e.key === 'Enter') note.blur(); });   // Enter sluit het toetsenbord
   modal(`${name}: geland of gevangen?`,
-    btn('Geland', () => saveThrow(team, name, 'landed'), 'primary'),
-    btn('Gevangen', () => saveThrow(team, name, 'caught')),
+    note,
+    btn('Geland', () => saveThrow(team, name, 'landed', note.value), 'primary'),
+    btn('Gevangen', () => saveThrow(team, name, 'caught', note.value)),
     btn('Annuleer', cancelThrow));
 }
 
-async function saveThrow(team, thrower, status) {
+async function saveThrow(team, thrower, status, note = '') {
   const [[sx, sy], [ex, ey]] = points;
   const t = {
     match_id: match.id,
@@ -218,7 +221,7 @@ async function saveThrow(team, thrower, status) {
     team, thrower,
     distance: Math.hypot(ex - sx, ey - sy),     // rechte werpafstand (m)
     actual_distance: Math.abs(ey - sy),         // enkel in de lengte van het veld (m)
-    status,
+    status, note: note.trim(),
     start_x: sx, start_y: sy, end_x: ex, end_y: ey,
     buffer_area: (ex < 0 || ex > FIELD_W || ey < 0 || ey > FIELD_L) ? 1 : 0
   };
@@ -237,6 +240,26 @@ async function deleteLastThrow() {
   throws = throws.filter(t => t.id !== last.id);
   shown = []; extraText = '';
   draw(); updateLabel();
+}
+
+// Notitie toevoegen of aanpassen bij de laatste worp, bv. tussen twee worpen in.
+function editLastNote() {
+  if (!match) return info('Geen match geladen.');
+  if (!throws.length) return info('Nog geen worpen.');
+  const last = throws.reduce((a, b) => (a.id > b.id ? a : b));
+  const note = h('input', {placeholder: 'Notitie', maxlength: '200', enterkeyhint: 'done', value: last.note || ''});
+  note.addEventListener('keydown', e => { if (e.key === 'Enter') note.blur(); });
+  modal(`Notitie bij worp ${last.throw_nr}`,
+    h('small', {}, `${last.thrower} - ${last.status === 'landed' ? 'geland' : 'gevangen'}`),
+    note,
+    btn('Bewaar', async () => {
+      last.note = note.value.trim();
+      await req(store('throws', 'readwrite').put(last));
+      closeModal();
+      shown = []; extraText = '';
+      draw(); updateLabel();
+    }, 'primary'),
+    btn('Annuleer', closeModal));
 }
 
 // ------------------------------------------------------------ matchen
@@ -335,6 +358,8 @@ function showPlayer(name) {
       `Max. werpafstand: ${Math.max(...shown.map(t => t.distance)).toFixed(2)} m\n` +
       `Gem. lengte-afstand: ${(sum(shown, 'actual_distance') / n).toFixed(2)} m` +
       (landed.length ? `\nGem. lengte-afstand geland: ${(sum(landed, 'actual_distance') / landed.length).toFixed(2)} m` : '');
+    const notes = shown.filter(t => t.note).map(t => `Worp ${t.throw_nr}: ${t.note}`);
+    if (notes.length) extraText += '\n\nNotities:\n' + notes.join('\n');
   } else {
     extraText = `\n\n${name}: nog geen worpen`;
   }
@@ -350,12 +375,12 @@ function download(name, text, type) {
 function exportCSV() {
   closeModal();
   if (!match) return info('Geen match geladen.');
-  const cols = ['throw_nr', 'team', 'thrower', 'distance', 'actual_distance', 'status',
+  const cols = ['throw_nr', 'team', 'thrower', 'distance', 'actual_distance', 'status', 'note',
                 'start_x', 'start_y', 'end_x', 'end_y', 'buffer_area'];
   const decimals = ['distance', 'actual_distance', 'start_x', 'start_y', 'end_x', 'end_y'];
   const cell = (c, v) => {
     if (decimals.includes(c)) return v.toFixed(3).replace('.', ',');   // komma als decimaalteken: Belgisch Excel
-    const s = String(v);
+    const s = c === 'note' ? (v || '') : String(v);                    // oudere worpen hebben geen notitie
     return /[;"\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
   };
   const lines = [cols.join(';'), ...throws.map(t => cols.map(c => cell(c, t[c])).join(';'))];
@@ -391,6 +416,7 @@ $('#menuBtn').addEventListener('click', () => {
     item('Laad match', loadMatchList),
     item('Teams', editTeams),
     item('Toon worpen', pickPlayer),
+    item('Notitie bij laatste worp', editLastNote),
     item('Laatste worp verwijderen', deleteLastThrow),
     item('Exporteer CSV (deze match)', exportCSV),
     item('Back-up maken (alles)', exportBackup),
